@@ -12,6 +12,8 @@ import sys
 import tty
 import termios
 import argparse
+import stat
+import socket
 
 
 
@@ -85,7 +87,11 @@ class SFTPShell(cmd.Cmd):
             print("Authentication failed.")
             sys.exit(1)
 
+        # keep the connection alive between commands, and fail a stalled transfer after 60s instead of
+        # hanging forever (the file it stops on is never the problem)
+        self.transport.set_keepalive(30)
         self.sftp = paramiko.SFTPClient.from_transport(self.transport)
+        self.sftp.get_channel().settimeout(60)
         print("Connected successfully!")
 
     # -------------------
@@ -137,7 +143,11 @@ class SFTPShell(cmd.Cmd):
                 return
             for f in matches:
                 if recursive and self._is_remote_dir(f):
-                    self._get_recursive(f, f)
+                    try:
+                        self._get_recursive(f, f)
+                    except RuntimeError as e:
+                        print(e)
+                        return
                 else:
                     self.sftp.get(f, f)
                     print(f"Downloaded {f}")
@@ -147,7 +157,10 @@ class SFTPShell(cmd.Cmd):
                 if recursive:
                     local_dir = os.path.basename(path.rstrip("/"))
                     os.makedirs(local_dir,exist_ok=True)
-                    self._get_recursive(path, local_dir)
+                    try:
+                        self._get_recursive(path, local_dir)
+                    except RuntimeError as e:
+                        print(e)
                 else:
                         self.sftp.get(path, os.path.basename(path))
                         print(f"Downloaded {path}")
@@ -155,15 +168,32 @@ class SFTPShell(cmd.Cmd):
                 print(f" {path} does not exist")
 
     def _get_recursive(self, remote_path, local_path):
+        """
+        incremental: one listing per directory (names, sizes and times together), and a file whose local copy has
+        the remote size and modification time is skipped; downloads get the remote time, so the next get -r only
+        fetches new or changed files (a log still being written grows, so it's fetched again)
+        """
         os.makedirs(local_path, exist_ok=True)
-        for f in self.sftp.listdir(remote_path):
-            remote_file = remote_path + "/" + f
-            local_file = os.path.join(local_path, f)
-            if self._is_remote_dir(remote_file):
+        skipped = 0
+        for attr in self.sftp.listdir_attr(remote_path):
+            remote_file = remote_path + "/" + attr.filename
+            local_file = os.path.join(local_path, attr.filename)
+            if stat.S_ISDIR(attr.st_mode):
                 self._get_recursive(remote_file, local_file)
-            else:
+                continue
+            if os.path.exists(local_file):
+                st = os.stat(local_file)
+                if st.st_size == attr.st_size and int(st.st_mtime) == attr.st_mtime:
+                    skipped += 1
+                    continue
+            try:
                 self.sftp.get(remote_file, local_file)
-                print(f"Downloaded {remote_file}")
+            except socket.timeout:
+                raise RuntimeError(f"timed out on {remote_file}: run get -r again to resume (finished files are skipped)")
+            os.utime(local_file, (attr.st_atime, attr.st_mtime))
+            print(f"Downloaded {remote_file}")
+        if skipped:
+            print(f"{remote_path}: {skipped} files already up to date")
 
     def _is_remote_dir(self, path):
         try:
